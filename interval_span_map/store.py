@@ -25,6 +25,16 @@ FRAME_SIZE = FRAME.size + 4
 ROOT_SIZE = ROOT.size + 4
 NAME = re.compile(r'([1-9][0-9]{0,19})\.(pages|wal)')
 
+LINKS = ('A', 'B', 'C')
+SEQ_PENDING, SEQ_COMMIT, SEQ_ABORT, SEQ_EVICT = 1, 2, 3, 4
+SEQ_MAGIC = b'ISEQ'
+SEQ_HEADER = struct.Struct('>4sBBQQQQH')
+SEQ_RETAIN_TOTAL = 8
+SEQ_RETAIN_PER_LINK = 2
+SEQ_REWRITE_FRAMES = 128
+SEQ_INDEX_NAME = 'SEQ.idx'
+SEQ_NEXT_NAME = 'SEQ.next'
+
 
 class RequestError(Exception):
     code = 'invalid'
@@ -36,6 +46,14 @@ class Busy(RequestError):
 
 class Conflict(RequestError):
     code = 'conflict'
+
+
+class SeqConflict(RequestError):
+    code = 'seq_conflict'
+
+
+class SeqEvicted(RequestError):
+    code = 'seq_evicted'
 
 
 class Expired(RequestError):
@@ -96,6 +114,55 @@ def check_time(deadline):
         raise Deadline('deadline elapsed')
 
 
+def link_id(value):
+    if not isinstance(value, str) or value not in LINKS:
+        raise RequestError('link must be one of A, B, C')
+    return LINKS.index(value)
+
+
+def sequence(value):
+    if type(value) is not int or not 1 <= value <= HIGH:
+        raise RequestError('sequence must be a positive signed 64-bit integer')
+    return value
+
+
+def canonical(ops):
+    """Order-sensitive canonical bytes for a validated operation tuple."""
+    parts = [struct.pack('>H', len(ops))]
+    for lo, hi, tag in ops:
+        parts.append(struct.pack('>Bqq', int(tag is not None), lo, hi))
+        if tag is not None:
+            parts.append(struct.pack('>B', len(tag)))
+            parts.append(tag)
+    return b''.join(parts)
+
+
+def decode_blob(blob):
+    try:
+        count, = struct.unpack_from('>H', blob, 0)
+        pos = 2
+        result = []
+        for _ in range(count):
+            assign, lo, hi = struct.unpack_from('>Bqq', blob, pos)
+            pos += 17
+            if lo >= hi or assign not in (0, 1):
+                raise ValueError
+            tag = None
+            if assign:
+                size, = struct.unpack_from('>B', blob, pos)
+                pos += 1
+                tag = blob[pos:pos + size]
+                if len(tag) != size or len(tag) > 64:
+                    raise ValueError
+                pos += size
+            result.append((lo, hi, tag))
+        if pos != len(blob):
+            raise ValueError
+    except (struct.error, ValueError) as exc:
+        raise Corrupt('SEQ payload') from exc
+    return tuple(result)
+
+
 def seal(data):
     return data + struct.pack('>I', zlib.crc32(data))
 
@@ -138,6 +205,16 @@ class Head:
         return seal(ROOT.pack(b'ISR1', *vars(self).values()))
 
 
+@dataclass(frozen=True)
+class SeqRecord:
+    link: int
+    seq: int
+    expected: int
+    blob: bytes
+    version: int
+    generation: int
+
+
 def write(f, data):
     view = memoryview(data)
     while view:
@@ -160,6 +237,11 @@ class Store:
         self.views = {}
         self.active = collections.Counter()
         self.retired = {}
+        self.seq_records = {}
+        self.seq_order = collections.deque()
+        self.seq_highwater = {}
+        self.seq_evicted = {}
+        self.seq_frames = 0
         self.failed = False
         self.closed = False
         self.phase = _phase
@@ -213,7 +295,8 @@ class Store:
                     # A concurrent status scan can race retired-file unlink or root rename.
                     continue
                 if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or
-                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next') and not NAME.fullmatch(entry.name)):
+                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next', SEQ_INDEX_NAME, SEQ_NEXT_NAME)
+                        and not NAME.fullmatch(entry.name)):
                     raise Corrupt('unexpected directory entry: ' + entry.name)
                 found[entry.name] = s.st_size
                 total += s.st_size
@@ -272,10 +355,11 @@ class Store:
                 with path.open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        for name in found.keys() - {'LOCK', 'ROOT', pages.name, wal.name}:
+        for name in found.keys() - {'LOCK', 'ROOT', pages.name, wal.name, SEQ_INDEX_NAME}:
             (self.path / name).unlink()
         self.sync_dir()
         self.head = h
+        self.load_sequence_log(h)
 
     def validate_log(self, h, pages, wal, deadline):
         root = end = count = 0
@@ -413,6 +497,44 @@ class Store:
         finally:
             self.writer.release()
 
+    def build_candidate(self, old, items, check):
+        same = items is not None
+        if not same and old.generation == (1 << 64) - 1:
+            raise Capacity('generation exhausted')
+        read = lambda ident: self.read(old.generation, ident)
+        candidate = Candidate(read, old.pages if same else 0, old.root if same else 0,
+                              old.count, self.limits.candidate_pages, check)
+        if same:
+            for lo, hi, tag in items:
+                candidate.replace(lo, hi, tag, self.limits.intervals)
+                candidate.retain_reachable()
+        else:
+            entries = []
+            for entry in scan(read, old.root, LOW):
+                check()
+                entries.append(entry)
+            candidate.rebuild(entries)
+        gen = old.generation + (not same)
+        pages = EncodedPages(gen, candidate.base, candidate.nodes)
+        h = Head(gen, old.version + same, candidate.root, candidate.count,
+                 candidate.base + len(pages), (old.wal if same else 0) + FRAME_SIZE,
+                 old.checkpoint if same else old.version)
+        height = candidate.read(h.root).level + 1 if h.root else 0
+        return candidate, h, pages, height
+
+    def commit_mutation(self, old, h, pages, height, candidate, check):
+        self.persist(old, h, pages, check)
+        with self.state:
+            self.head = h
+            self.height = height
+            if old.generation != h.generation:
+                self.retired[old.generation] = old.pages * PAGE + old.wal
+        with self.cache_lock:
+            self.metrics['splits'] += candidate.splits
+            self.metrics['merges'] += candidate.merges
+            if old.generation != h.generation:
+                self.metrics['compaction_bytes'] += len(pages) * PAGE + FRAME_SIZE
+
     def mutate(self, expected, items, deadline):
         with self.mutation_lock(deadline):
             self.available()
@@ -421,41 +543,219 @@ class Store:
             check()
             if items is not None and expected != old.version:
                 raise Conflict('version changed')
-            same = items is not None
-            if not same and old.generation == (1 << 64) - 1:
-                raise Capacity('generation exhausted')
-            read = lambda ident: self.read(old.generation, ident)
-            candidate = Candidate(read, old.pages if same else 0, old.root if same else 0,
-                                  old.count, self.limits.candidate_pages, check)
-            if same:
-                for lo, hi, tag in items:
-                    candidate.replace(lo, hi, tag, self.limits.intervals)
-                    candidate.retain_reachable()
-            else:
-                entries = []
-                for entry in scan(read, old.root, LOW):
-                    check()
-                    entries.append(entry)
-                candidate.rebuild(entries)
-            # Encode one page at a time in persist; candidate nodes share unaffected entries.
-            gen = old.generation + (not same)
-            pages = EncodedPages(gen, candidate.base, candidate.nodes)
-            h = Head(gen, old.version + same, candidate.root, candidate.count,
-                     candidate.base + len(pages), (old.wal if same else 0) + FRAME_SIZE,
-                     old.checkpoint if same else old.version)
-            height = candidate.read(h.root).level + 1 if h.root else 0
-            self.persist(old, h, pages, check)
-            with self.state:
-                self.head = h
-                self.height = height
-                if not same:
-                    self.retired[old.generation] = old.pages * PAGE + old.wal
-            with self.cache_lock:
-                self.metrics['splits'] += candidate.splits
-                self.metrics['merges'] += candidate.merges
-                if not same:
-                    self.metrics['compaction_bytes'] += len(pages) * PAGE + FRAME_SIZE
+            candidate, h, pages, height = self.build_candidate(old, items, check)
+            self.commit_mutation(old, h, pages, height, candidate, check)
             return {'version': h.version, 'generation': h.generation}
+
+    def apply_seq(self, link, seq, expected, items, *, deadline=float('inf')):
+        """Idempotent, per-link ordered write with replayable commit results."""
+        if type(expected) is not int or not 0 <= expected < (1 << 64) - 1:
+            raise RequestError('expected unsigned version below exhaustion')
+        link_index = link_id(link)
+        seq = sequence(seq)
+        with self.mutation_lock(deadline):
+            self.available()
+            check = lambda: check_time(deadline)
+            check()
+            key = link_index, seq
+            record = self.seq_records.get(key)
+            # An evicted sequence is judged before the payload is inspected, so an
+            # unqueryable sequence number can never be mistaken for new work.
+            if record is None and seq <= self.seq_highwater.get(link_index, 0):
+                raise SeqEvicted('sequence result no longer retained')
+            ops = operations(items)
+            blob = canonical(ops)
+            if record is not None:
+                if record.expected != expected or record.blob != blob:
+                    raise SeqConflict('sequence already committed with a different request')
+                # Replay: no state change, no I/O; the original result stays authoritative.
+                return {'version': record.version, 'generation': record.generation,
+                        'replayed': True}
+            old = self.head
+            if seq != self.seq_highwater.get(link_index, 0) + 1:
+                raise RequestError('sequence gap: next expected %d' %
+                                   (self.seq_highwater.get(link_index, 0) + 1))
+            if expected != old.version:
+                raise Conflict('version changed')
+            candidate, h, pages, height = self.build_candidate(old, ops, check)
+            # Reservation still happens before any durable candidate bytes; the SEQ log
+            # adds one managed file the first time a sequenced batch is committed.
+            seq_is_new = not (self.path / SEQ_INDEX_NAME).exists()
+            self.reserve_commit(old, h, pages, extra_files=1 if seq_is_new else 0)
+            pending = SeqRecord(link_index, seq, expected, blob, h.version, h.generation)
+            try:
+                self.append_sequence(SEQ_PENDING, pending, check, phase='seq_before_pending')
+            except (OSError, Unknown) as exc:
+                with self.state:
+                    self.failed = True
+                raise Unknown('SEQ record write failed; reopen required') from exc
+            self.commit_mutation(old, h, pages, height, candidate, check)
+            try:
+                self.append_sequence(SEQ_COMMIT, pending, check, phase='seq_after_publish')
+            except BaseException as exc:
+                # The tree commit is already durable; recovery reconciles the PENDING frame.
+                with self.state:
+                    self.failed = True
+                raise Unknown('commit durable but SEQ record uncertain; reopen required') from exc
+            self.remember_sequence(pending)
+            return {'version': h.version, 'generation': h.generation, 'replayed': False}
+
+    def reserve_commit(self, old, h, pages, *, extra_files=0):
+        same = old.generation == h.generation
+        found, size = self.inventory()
+        ceiling = self.limits.admission if same else self.limits.disk
+        if (size + len(pages) * PAGE + FRAME_SIZE + ROOT_SIZE > min(ceiling, self.limits.disk) or
+                len(found) + 1 + extra_files + (0 if same else 2) > self.limits.files
+                or h.wal > self.limits.wal):
+            raise Capacity('commit reservation')
+
+    def remember_sequence(self, record):
+        key = record.link, record.seq
+        self.seq_records[key] = record
+        self.seq_order.append(key)
+        self.seq_highwater[record.link] = max(record.seq, self.seq_highwater.get(record.link, 0))
+        self.converge_retention()
+
+    def protected(self, key):
+        link, seq = key
+        return seq > self.seq_highwater.get(link, 0) - SEQ_RETAIN_PER_LINK
+
+    def converge_retention(self):
+        # Global cap of eight, while every link's two most recent successes are protected.
+        # All older unprotected records leave the queryable window in commit order. The EVICT
+        # frame is the durable judgement; if a kill precedes it, reopen re-converges identically.
+        index = 0
+        while index < len(self.seq_order):
+            key = self.seq_order[index]
+            if self.protected(key) or len(self.seq_order) <= SEQ_RETAIN_TOTAL:
+                index += 1
+                continue
+            del self.seq_order[index]
+            record = self.seq_records.pop(key)
+            if key not in self.seq_evicted:
+                self.seq_evicted[key] = record
+                self.append_sequence(SEQ_EVICT, record, phase='seq_evict')
+
+    def seq_frame(self, kind, record):
+        # EVICT frames identify the key only; every other frame carries the canonical payload.
+        payload = record.blob if kind != SEQ_EVICT else b''
+        head = SEQ_HEADER.pack(SEQ_MAGIC, kind, record.link, record.seq, record.expected,
+                               record.version, record.generation, len(payload))
+        return head + payload
+
+    def append_sequence(self, kind, record, check=None, *, phase=None, allow_rewrite=True):
+        data = self.seq_frame(kind, record)
+        path = self.path / SEQ_INDEX_NAME
+        existed = path.exists()
+        with path.open('ab', buffering=0) as f:
+            if phase:
+                self.write_phase(f, data, phase)
+            else:
+                write(f, data)
+            os.fsync(f.fileno())
+        if not existed:
+            self.sync_dir()
+        self.seq_frames += 1
+        if check:
+            check()
+        if allow_rewrite and self.seq_frames >= SEQ_REWRITE_FRAMES:
+            self.rewrite_sequence_log()
+
+    def rewrite_sequence_log(self):
+        frames = [self.seq_frame(SEQ_COMMIT, self.seq_records[key]) for key in self.seq_order]
+        for key in sorted(self.seq_evicted):
+            link, seq = key
+            # EVICT frames carry only the key; metadata fields are zeroed.
+            marker = SeqRecord(link, seq, 0, b'', 0, 0)
+            frames.append(self.seq_frame(SEQ_EVICT, marker))
+        next_path = self.path / SEQ_NEXT_NAME
+        with next_path.open('xb', buffering=0) as f:
+            for frame in frames:
+                write(f, frame)
+            os.fsync(f.fileno())
+        os.replace(next_path, self.path / SEQ_INDEX_NAME)
+        self.sync_dir()
+        self.seq_frames = len(frames)
+
+    def load_sequence_log(self, head):
+        path = self.path / SEQ_INDEX_NAME
+        if not path.exists():
+            return
+        pending = []
+        committed = {}
+        evicted = {}
+        frames = 0
+        data = path.read_bytes()
+        pos = 0
+        while pos < len(data):
+            if len(data) - pos < SEQ_HEADER.size:
+                break
+            magic, kind, link, seq, expected, version, generation, blob_len = \
+                SEQ_HEADER.unpack_from(data, pos)
+            frame_end = pos + SEQ_HEADER.size + blob_len
+            if magic != SEQ_MAGIC or link >= len(LINKS) or not seq or frame_end > len(data):
+                raise Corrupt('SEQ log frame')
+            blob = bytes(data[pos + SEQ_HEADER.size:frame_end])
+            key = link, seq
+            if kind == SEQ_EVICT:
+                if blob_len:
+                    raise Corrupt('SEQ eviction frame')
+                if expected == version == generation == 0:
+                    # Compacted marker: the key is already absent from the retained set.
+                    if key in committed:
+                        raise Corrupt('SEQ eviction marker contradicts commit')
+                elif key not in committed:
+                    raise Corrupt('SEQ eviction frame without a committed record')
+                else:
+                    del committed[key]
+                evicted[key] = SeqRecord(link, seq, expected, b'', version, generation)
+            elif kind in (SEQ_PENDING, SEQ_COMMIT, SEQ_ABORT):
+                decode_blob(blob)
+                record = SeqRecord(link, seq, expected, blob, version, generation)
+                if kind == SEQ_PENDING:
+                    if key in committed or key in evicted:
+                        raise Corrupt('SEQ pending duplicates a settled frame')
+                    pending.append(record)
+                elif kind == SEQ_COMMIT:
+                    if not expected < version:
+                        raise Corrupt('SEQ commit frame')
+                    earlier = next((p for p in pending if (p.link, p.seq) == key), None)
+                    if earlier is not None and earlier.blob != blob:
+                        raise Corrupt('SEQ commit payload mismatch')
+                    committed[key] = record
+                    pending = [p for p in pending if (p.link, p.seq) != key]
+                else:
+                    pending = [p for p in pending if (p.link, p.seq) != key]
+            else:
+                raise Corrupt('unknown SEQ frame type')
+            pos = frame_end
+            frames += 1
+        if pos != len(data):
+            # A torn trailing frame from SIGKILL is truncated like other half-written tails.
+            with path.open('r+b') as f:
+                f.truncate(pos)
+                os.fsync(f.fileno())
+        for record in pending:
+            if head.version == record.expected + 1:
+                kind = SEQ_COMMIT
+            elif head.version == record.expected:
+                kind = SEQ_ABORT
+            else:
+                raise Corrupt('SEQ pending frame cannot be reconciled')
+            self.append_sequence(kind, record, allow_rewrite=False)
+            if kind == SEQ_COMMIT:
+                committed[(record.link, record.seq)] = record
+        order = sorted(committed.values(), key=lambda r: (r.version, r.link, r.seq))
+        self.seq_records = dict(committed)
+        self.seq_order = collections.deque((r.link, r.seq) for r in order)
+        self.seq_highwater = {}
+        for r in list(committed.values()) + list(evicted.values()):
+            self.seq_highwater[r.link] = max(r.seq, self.seq_highwater.get(r.link, 0))
+        self.seq_evicted = dict(evicted)
+        self.seq_frames = frames
+        # Re-derive the cap durably in case an eviction frame was lost to a kill.
+        self.converge_retention()
+
 
     def expire(self):
         now = time.monotonic()
@@ -565,6 +865,13 @@ class Store:
                           intervals=h.count, page_end=h.pages * PAGE, wal_end=h.wal,
                           pinned_views=len(self.views), active_reads=sum(self.active.values()),
                           pending_bytes=sum(self.retired.values()))
+            result['sequence'] = {
+                'retained': [{'link': LINKS[r.link], 'seq': r.seq, 'version': r.version,
+                              'generation': r.generation}
+                             for r in (self.seq_records[key] for key in self.seq_order)],
+                'next_seq': {LINKS[link]: self.seq_highwater.get(link, 0) + 1 for link in range(len(LINKS))},
+                'evicted': sorted((LINKS[link], seq) for link, seq in self.seq_evicted),
+            }
         with self.cache_lock:
             for name in ('page_reads', 'cache_hits', 'splits', 'merges', 'compaction_bytes', 'reclaimed_bytes'):
                 result[name] = self.metrics[name]

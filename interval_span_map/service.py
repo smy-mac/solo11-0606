@@ -12,12 +12,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .store import Busy, Capacity, Corrupt, Deadline, Limits, RequestError, Store, Unknown, check_time
+from .store import (Busy, Capacity, Corrupt, Deadline, Limits, RequestError, Store, Unknown,
+                    check_time)
 
 MAX_FRAME = 1024 ** 2
 LENGTH = struct.Struct('>I')
 FIELDS = {
-    'apply': ('expected', 'operations'), 'compact': (), 'status': (), 'pin': (),
+    'apply': ('expected', 'operations'), 'apply_seq': ('link', 'seq', 'expected', 'operations'),
+    'compact': (), 'status': (), 'pin': (),
     'point': ('view', 'x'), 'window': ('view', 'lo', 'hi'), 'release': ('view',),
 }
 
@@ -234,7 +236,7 @@ class Server:
         if fields is None or request.keys() != {'op', *fields}:
             raise RequestError('unknown operation or incorrect fields')
         args = tuple(request[key] for key in fields)
-        if name in ('apply', 'compact'):
+        if name in ('apply', 'apply_seq', 'compact'):
             return self.enqueue(sock, name, args)
         if name in ('point', 'window'):
             deadline = time.monotonic() + self.timing.query

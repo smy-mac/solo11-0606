@@ -18,8 +18,15 @@ def main():
             elif call['role'] == 'write':
                 version = call['version']
                 result = []
-                for batch in call['batches']:
-                    result.append(ok(client.request('apply', expected=version, operations=batch)))
+                link = call.get('link')
+                seq = call.get('seq')
+                for index, batch in enumerate(call['batches']):
+                    if link is None:
+                        reply = ok(client.request('apply', expected=version, operations=batch))
+                    else:
+                        reply = ok(client.request('apply_seq', link=link[index], seq=seq[index],
+                                                  expected=version, operations=batch))
+                    result.append(reply)
                     version += 1
                 if call['compact']:
                     result.append(ok(client.request('compact')))

@@ -1,4 +1,5 @@
 """Compile, test and measure the frozen implementation using only local processes."""
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -192,6 +193,165 @@ def mixed(data, spec):
                 reclaimed_bytes=final['reclaimed_bytes'], before_release=before_release, final_status=final)
 
 
+def managed_lengths(directory):
+    total = 0
+    for entry in Path(directory).iterdir():
+        if entry.is_file():
+            total += entry.stat().st_size
+    return total
+
+
+def handoff(data, spec):
+    """Seed-71953 sequenced handoff: 30 idempotent batches, replay checks and a zero-growth storm."""
+    server = Service(data, direct=True)
+    clients, client_logs = [], []
+    version = 0
+    links = ('A', 'B', 'C')
+    wave_requests = {}
+    try:
+        with server.client() as control:
+            preload = spec['preload']
+            for offset in range(0, len(preload), 16):
+                version = ok(control.request('apply', expected=version,
+                                             operations=preload[offset:offset+16]))['version']
+            assert version == 64, version
+            initial = ok(control.request('status'))
+        for _ in range(3):
+            clients.append(LoadClient(server))
+        writer, old_reader, latest_reader = clients
+        old_reader.send(role='pin')
+        pinned = old_reader.read(time.monotonic()+5)
+        assert pinned['version'] == 64
+        results = []
+        initial_version = version
+        start = time.monotonic_ns()
+        deadline = start / 1e9 + 90
+        for index, wave in enumerate(spec['waves'], start=1):
+            seqs = [index] * 3
+            writer.send(role='write', version=version, batches=wave['batches'],
+                        compact=wave['compact'], link=list(links), seq=seqs)
+            old_reader.send(role='read', view=pinned['view'], queries=wave['queries'])
+            writes = writer.read(deadline)
+            wave_requests[index] = [
+                dict(link=links[i], seq=index, expected=version + i,
+                     operations=wave['batches'][i]) for i in range(3)]
+            version += len(wave['batches'])
+            latest_reader.send(role='read', queries=wave['queries'])
+            old = old_reader.read(deadline)
+            latest = latest_reader.read(deadline)
+            results.append((writes, old, latest))
+        elapsed = (time.monotonic_ns() - start) / 1e9
+        assert 0 < elapsed <= 90
+        history = list(preload)
+        expected_version = initial_version
+        generation = pinned['generation']
+        samples = []
+        batches = queries = compactions = 0
+        for wave, (writes, old, latest) in zip(spec['waves'], results):
+            commits = []
+            for batch in wave['batches']:
+                history.extend(batch)
+                expected_version += 1
+                commits.append({'version': expected_version, 'generation': generation})
+                batches += 1
+            if wave['compact']:
+                generation += 1
+                compactions += 1
+                commits.append({'version': expected_version, 'generation': generation})
+            # Sequenced write replies carry the same version/generation, plus a replay flag.
+            assert [{'version': w['version'], 'generation': w['generation']} for w in writes] == commits
+            assert all(w['replayed'] is False for w in writes[:3])
+            for result, model, ver in ((old, preload, initial_version), (latest, history, expected_version)):
+                samples.extend(result['query_ns'])
+                answers = []
+                for query in wave['queries']:
+                    if query['op'] == 'point':
+                        answers.append({'version': ver, 'tag': expected_point(model, query['x'])})
+                    else:
+                        answers.append({'version': ver,
+                                        'intervals': expected_window(model, query['lo'], query['hi'])})
+                    queries += 1
+                assert result['replies'] == answers, (result, answers)
+        assert (batches, queries, compactions) == (30, 80, 2)
+        # Thirty batches confirmed continuously in one process: version must be exactly 94.
+        assert version == 94 == expected_version, version
+        with server.client() as control:
+            assert ok(control.request('status'))['version'] == 94
+        # After each confirmed compaction, a fresh connection resends that wave's A/B/C
+        # requests. The 8-result window may already have retired older waves; those report
+        # seq_evicted explicitly and are never re-applied. Queryable waves return originals.
+        replay_originals = {}
+        replay_evicted = {}
+        for wave_index in (5, 10):
+            base_version = 64 + sum(len(w['batches']) for w in spec['waves'][:wave_index]) - 3
+            with server.client() as fresh:
+                for i, link in enumerate(links):
+                    request = wave_requests[wave_index][i]
+                    reply = fresh.request('apply_seq', **request)
+                    if reply.get('error') == 'seq_evicted':
+                        replay_evicted[(wave_index, link)] = reply['error']
+                        continue
+                    reply = ok(reply)
+                    assert reply['replayed'] is True
+                    assert reply['version'] == base_version + i + 1, reply
+                    replay_originals[(wave_index, link)] = reply['version']
+        # Wave 10 is the newest success set: all three links must still return originals.
+        assert all((10, link) in replay_originals for link in links), replay_originals
+        assert replay_originals[(10, 'A')] == 92
+        assert replay_originals[(10, 'B')] == 93
+        assert replay_originals[(10, 'C')] == 94
+        # Release the version-64 view and wait for the old generation to be reclaimed.
+        old_reader.send(role='release', view=pinned['view'])
+        assert old_reader.read(time.monotonic()+5) == {}
+        with server.client() as control:
+            end = time.monotonic() + 5
+            while True:
+                final = ok(control.request('status'))
+                if not final['pending_bytes']:
+                    break
+                assert time.monotonic() < end, final
+                time.sleep(.01)
+            assert not (Path(data) / '1.pages').exists()
+            boundary_before = tuple(final[k] for k in ('version', 'generation', 'page_end', 'wal_end'))
+            peak_bytes = managed_lengths(data)
+        # Two clients each replay C wave 10 (C seq 10) 128 times, sequentially, in parallel.
+        c10 = wave_requests[10][2]
+        storm_start = time.monotonic_ns()
+
+        def storm():
+            seen = []
+            with server.client() as connection:
+                for _ in range(128):
+                    reply = ok(connection.request('apply_seq', **c10))
+                    assert reply['replayed'] is True
+                    seen.append(reply['version'])
+            return seen
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            storm_results = list(pool.map(lambda _: storm(), range(2)))
+        storm_elapsed = (time.monotonic_ns() - storm_start) / 1e9
+        assert all(seen == [94] * 128 for seen in storm_results)
+        with server.client() as control:
+            after = ok(control.request('status'))
+            boundary_after = tuple(after[k] for k in ('version', 'generation', 'page_end', 'wal_end'))
+        assert boundary_after == boundary_before == (94, after['generation'],
+                                                      boundary_before[2], boundary_before[3])
+        growth = managed_lengths(data) - peak_bytes
+        assert growth == 0, growth
+    finally:
+        for child in clients:
+            client_logs.append(child.close())
+        code = server.close()
+    assert code == 0 and all(log['status'] == 0 for log in client_logs)
+    assert math.isfinite(server.rss) and server.rss > 0
+    return dict(duration_s=elapsed, storm_s=storm_elapsed, service_pid=server.ready['pid'],
+                peak_rss_kib=server.rss, batches=batches, queries=queries, compactions=compactions,
+                replay_originals={f'{w}-{l}': v for (w, l), v in replay_originals.items()},
+                replay_evicted=[f'{w}-{l}' for (w, l) in replay_evicted],
+                storm_replies=sum(len(r) for r in storm_results), managed_growth_bytes=growth,
+                final_boundary=boundary_after, final_status=after)
+
+
 def capture(args, *, cwd, name, timeout, report, env=None):
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(args, cwd=cwd, stdout=stdout, stderr=stderr,
@@ -275,6 +435,21 @@ def main():
                     report['rounds'].append(dict(warmup=i < WARMUP, **mixed(round_data, spec)))
             finally:
                 os.chdir(previous)
+            report['checks'].append(dict(name=check, passed=True))
+            check = 'sequenced handoff: idempotent replay, retention window and zero-growth replay storm'
+            try:
+                os.chdir(copy)
+                for i in range(WARMUP + REPETITIONS):
+                    handoff_data = scratch / f'handoff-{i}'
+                    report.setdefault('handoff_rounds', []).append(
+                        dict(warmup=i < WARMUP, **handoff(handoff_data, spec)))
+            finally:
+                os.chdir(previous)
+            measured_handoff = report['handoff_rounds'][WARMUP:]
+            for record in measured_handoff:
+                assert record['final_boundary'][0] == 94
+                assert record['storm_replies'] == 256
+                assert record['managed_growth_bytes'] == 0
             report['checks'].append(dict(name=check, passed=True))
             measured = report['rounds'][WARMUP:]
             report['workload']['operations_per_measured_round'] = {k: measured[0][k] for k in ('batches','queries','compactions')}

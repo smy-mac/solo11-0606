@@ -230,7 +230,7 @@ def environment():
 
 
 def timeout(*_):
-    raise TimeoutError('600-second baseline deadline')
+    raise TimeoutError('1200-second verification deadline')
 
 
 def main():
@@ -246,7 +246,7 @@ def main():
                   rss_scope='Direct wait4 ru_maxrss for the serving PID, from start to exit. Linux KiB; Darwin bytes divided by 1024.')
     check = 'source path and offline build'
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(600)
+    signal.alarm(1200)
     try:
         assert Path(interval_span_map.__file__).resolve().is_relative_to(ROOT), interval_span_map.__file__
         report['engine_source'] = str(Path(interval_span_map.__file__).resolve())
@@ -286,6 +286,29 @@ def main():
                 check = 'formal TCP loopback transport'
                 raise RuntimeError('Socketpair diagnostic mode does not certify the TCP baseline')
             report['measurements'] = measurements
+            check = 'scope-protected commits: regression, freeze/modified space bound, nine conflicts, kill recovery and old-format opening'
+            scoped_proc = subprocess.run(
+                command(str(ROOT / 'tools' / 'verify_scoped.py')),
+                cwd=str(ROOT), capture_output=True, text=True, timeout=1500)
+            scoped_out = scoped_proc.stdout or ''
+            scoped_report = None
+            for line in scoped_out.splitlines():
+                if line.startswith('SCOPED_REPORT '):
+                    try:
+                        scoped_report = json.loads(line[len('SCOPED_REPORT '):])
+                    except ValueError:
+                        pass
+            scoped_passed = scoped_proc.returncode == 0 and (scoped_report or {}).get('passed') is True
+            report['scoped_acceptance'] = {
+                'returncode': scoped_proc.returncode,
+                'summary': scoped_report,
+                'stdout_tail': scoped_out[-6000:],
+                'stderr_tail': (scoped_proc.stderr or '')[-6000:],
+            }
+            report['checks'].append(dict(name=check, passed=scoped_passed,
+                                         detail='' if scoped_passed else
+                                         (scoped_proc.stderr or scoped_out)[-3000:]))
+            assert scoped_passed, 'scope-protected acceptance failed; see report scoped_acceptance'
     except Exception as exc:
         report['checks'].append(dict(name=check, passed=False, detail=str(exc)))
         report['failure_traceback'] = traceback.format_exc()

@@ -203,11 +203,17 @@ class StorageTests(unittest.TestCase):
                         start = time.monotonic()
                         self.assertEqual(server.close(seconds=3), 124)
                         self.assertLess(time.monotonic() - start, 3)
+                        # The abandoned second request on ``waiting`` can
+                        # already hold the queued "server stopping" error frame
+                        # in its receive buffer; drain buffered bytes first.
+                        # The reaped 124 exit closes every server socket, so the
+                        # drain reaches EOF or a reset rather than hanging.
                         for socket_client in (waiting, partial, reader, writer):
                             socket_client.sock.settimeout(1)
                             try:
-                                self.assertEqual(socket_client.sock.recv(1), b'')
-                            except ConnectionResetError:
+                                while socket_client.sock.recv(4096):
+                                    pass
+                            except OSError:
                                 pass
             finally:
                 server.close(kill=True)

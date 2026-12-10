@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .tree import PAGE, MIN, Candidate, Capacity, Corrupt, decode, encode, scan
+from .journal import (JOURNAL_NAME, MAX_GUARDS, SCOPE_LOOKBACK, append_record,
+                      merge_windows, recover as recover_journal, windows_overlap)
 
 LOW, HIGH = -(1 << 63), (1 << 63) - 1
 MIB = 1024 ** 2
@@ -36,6 +38,11 @@ class Busy(RequestError):
 
 class Conflict(RequestError):
     code = 'conflict'
+
+
+class StaleBase(RequestError):
+    """Base version is too far behind or its write history is unavailable."""
+    code = 'stale'
 
 
 class Expired(RequestError):
@@ -85,6 +92,35 @@ def operations(items):
             if len(tag) > 64 or base64.b64encode(tag).decode('ascii') != text:
                 raise RequestError('noncanonical Base64 or oversized tag')
         result.append((lo, hi, tag))
+    return result
+
+
+def base_version(value):
+    if type(value) is not int or not 0 <= value < (1 << 64) - 1:
+        raise RequestError('expected unsigned base version below exhaustion')
+    return value
+
+
+def guard_windows(items):
+    """Validate the optional 0..16 explicit non-empty half-open windows."""
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > MAX_GUARDS:
+        raise RequestError('expected 0 to 16 guard windows')
+    result = []
+    for item in items:
+        if isinstance(item, dict):
+            if set(item) != {'lo', 'hi'}:
+                raise RequestError('guard window fields')
+            lo, hi = item['lo'], item['hi']
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            lo, hi = item
+        else:
+            raise RequestError('expected guard window with lo and hi')
+        lo, hi = bounds(lo, hi)
+        if lo >= hi:
+            raise RequestError('guard window must be non-empty')
+        result.append((lo, hi))
     return result
 
 
@@ -158,6 +194,7 @@ class Store:
         self.cache = collections.OrderedDict()
         self.metrics = collections.Counter()
         self.views = {}
+        self.footprints = {}
         self.active = collections.Counter()
         self.retired = {}
         self.failed = False
@@ -213,7 +250,8 @@ class Store:
                     # A concurrent status scan can race retired-file unlink or root rename.
                     continue
                 if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or
-                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next') and not NAME.fullmatch(entry.name)):
+                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next', JOURNAL_NAME)
+                        and not NAME.fullmatch(entry.name)):
                     raise Corrupt('unexpected directory entry: ' + entry.name)
                 found[entry.name] = s.st_size
                 total += s.st_size
@@ -272,10 +310,13 @@ class Store:
                 with path.open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        for name in found.keys() - {'LOCK', 'ROOT', pages.name, wal.name}:
+        for name in found.keys() - {'LOCK', 'ROOT', JOURNAL_NAME, pages.name, wal.name}:
             (self.path / name).unlink()
         self.sync_dir()
         self.head = h
+        # Footprint history is independent of generations and survives
+        # compaction; reconcile torn/orphan tails against the root version.
+        self.footprints = recover_journal(self.path, h.version)
 
     def validate_log(self, h, pages, wal, deadline):
         root = end = count = 0
@@ -337,7 +378,7 @@ class Store:
             raise Corrupt('tree count mismatch')
         return height
 
-    def persist(self, old, new, data, check):
+    def persist(self, old, new, data, check, footprint=None):
         same = old is not None and old.generation == new.generation
         first = old.pages if same else 0
         base_wal = old.wal if same else 0
@@ -376,6 +417,12 @@ class Store:
                 os.fsync(f.fileno())
             os.replace(self.path / 'ROOT.next', self.path / 'ROOT')
             self.sync_dir()
+            if footprint is not None:
+                # The root is now the commit point; make the matching write
+                # footprint durable before any post-publish barrier/reply so
+                # a kill at either boundary recovers tree and history together.
+                journal_version, journal_spans = footprint
+                append_record(self.path, journal_version, journal_spans)
             if self.phase:
                 self.phase(stage + '_after_publish')
         except BaseException as exc:
@@ -398,10 +445,60 @@ class Store:
     def apply(self, expected, items, *, deadline=float('inf')):
         if type(expected) is not int or not 0 <= expected < (1 << 64) - 1:
             raise RequestError('expected unsigned version below exhaustion')
-        return self.mutate(expected, operations(items), deadline)
+        ops = operations(items)
+        with self.mutation_lock(deadline):
+            self.available()
+            old = self.head
+            check = lambda: check_time(deadline)
+            check()
+            # The global optimistic check is intentionally unchanged.
+            if expected != old.version:
+                raise Conflict('version changed')
+            return self._commit_apply(old, ops, check)
+
+    def scoped_apply(self, base, guards, items, *, deadline=float('inf')):
+        """Commit ``items`` only if no batch after ``base`` wrote the scope.
+
+        The protection scope is the caller's guard windows union the
+        non-empty spans of this batch's operations.  The decision and the
+        commit run under the same writer lock, so competing connections are
+        linearized: the later decision observes the earlier committed batch.
+        """
+        base = base_version(base)
+        windows = guard_windows(guards)
+        ops = operations(items)
+        with self.mutation_lock(deadline):
+            self.available()
+            old = self.head
+            check = lambda: check_time(deadline)
+            check()
+            current = old.version
+            if base > current:
+                raise RequestError('base version is in the future; reread')
+            if base != current:
+                if current - base > SCOPE_LOOKBACK:
+                    raise StaleBase('base is more than 32 committed batches behind; reread')
+                for version in range(base + 1, current + 1):
+                    if version not in self.footprints:
+                        raise StaleBase('base history is not continuously available; reread')
+            scope = merge_windows(list(windows) +
+                                  [(lo, hi) for lo, hi, _tag in ops if lo < hi])
+            if scope:
+                for version in range(base + 1, current + 1):
+                    recorded = self.footprints.get(version)
+                    if recorded and windows_overlap(scope, recorded):
+                        raise Conflict('protected range was written after the base version')
+            return self._commit_apply(old, ops, check)
 
     def compact(self, *, deadline=float('inf')):
-        return self.mutate(None, None, deadline)
+        with self.mutation_lock(deadline):
+            self.available()
+            old = self.head
+            check = lambda: check_time(deadline)
+            check()
+            if old.generation == (1 << 64) - 1:
+                raise Capacity('generation exhausted')
+            return self._commit_compaction(old, check)
 
     @contextlib.contextmanager
     def mutation_lock(self, deadline):
@@ -413,49 +510,58 @@ class Store:
         finally:
             self.writer.release()
 
-    def mutate(self, expected, items, deadline):
-        with self.mutation_lock(deadline):
-            self.available()
-            old = self.head
-            check = lambda: check_time(deadline)
+    def _commit_apply(self, old, items, check):
+        """Build and durably publish one same-generation apply batch."""
+        read = lambda ident: self.read(old.generation, ident)
+        candidate = Candidate(read, old.pages, old.root, old.count,
+                             self.limits.candidate_pages, check)
+        for lo, hi, tag in items:
+            candidate.replace(lo, hi, tag, self.limits.intervals)
+            candidate.retain_reachable()
+        # Encode one page at a time in persist; candidate nodes share unaffected entries.
+        gen = old.generation
+        pages = EncodedPages(gen, candidate.base, candidate.nodes)
+        version = old.version + 1
+        h = Head(gen, version, candidate.root, candidate.count,
+                 candidate.base + len(pages), old.wal + FRAME_SIZE, old.checkpoint)
+        height = candidate.read(h.root).level + 1 if h.root else 0
+        # The footprint is persisted inside publish, after ROOT replacement
+        # and before the post-publish barrier/reply.
+        spans = merge_windows((lo, hi) for lo, hi, _tag in items if lo < hi)
+        self.persist(old, h, pages, check, footprint=(version, spans))
+        with self.state:
+            self.head = h
+            self.height = height
+        self.footprints[version] = spans
+        with self.cache_lock:
+            self.metrics['splits'] += candidate.splits
+            self.metrics['merges'] += candidate.merges
+        return {'version': h.version, 'generation': h.generation}
+
+    def _commit_compaction(self, old, check):
+        """Rebuild the live tree into a compact new generation."""
+        read = lambda ident: self.read(old.generation, ident)
+        candidate = Candidate(read, 0, 0, old.count, self.limits.candidate_pages, check)
+        entries = []
+        for entry in scan(read, old.root, LOW):
             check()
-            if items is not None and expected != old.version:
-                raise Conflict('version changed')
-            same = items is not None
-            if not same and old.generation == (1 << 64) - 1:
-                raise Capacity('generation exhausted')
-            read = lambda ident: self.read(old.generation, ident)
-            candidate = Candidate(read, old.pages if same else 0, old.root if same else 0,
-                                  old.count, self.limits.candidate_pages, check)
-            if same:
-                for lo, hi, tag in items:
-                    candidate.replace(lo, hi, tag, self.limits.intervals)
-                    candidate.retain_reachable()
-            else:
-                entries = []
-                for entry in scan(read, old.root, LOW):
-                    check()
-                    entries.append(entry)
-                candidate.rebuild(entries)
-            # Encode one page at a time in persist; candidate nodes share unaffected entries.
-            gen = old.generation + (not same)
-            pages = EncodedPages(gen, candidate.base, candidate.nodes)
-            h = Head(gen, old.version + same, candidate.root, candidate.count,
-                     candidate.base + len(pages), (old.wal if same else 0) + FRAME_SIZE,
-                     old.checkpoint if same else old.version)
-            height = candidate.read(h.root).level + 1 if h.root else 0
-            self.persist(old, h, pages, check)
-            with self.state:
-                self.head = h
-                self.height = height
-                if not same:
-                    self.retired[old.generation] = old.pages * PAGE + old.wal
-            with self.cache_lock:
-                self.metrics['splits'] += candidate.splits
-                self.metrics['merges'] += candidate.merges
-                if not same:
-                    self.metrics['compaction_bytes'] += len(pages) * PAGE + FRAME_SIZE
-            return {'version': h.version, 'generation': h.generation}
+            entries.append(entry)
+        candidate.rebuild(entries)
+        gen = old.generation + 1
+        pages = EncodedPages(gen, candidate.base, candidate.nodes)
+        h = Head(gen, old.version, candidate.root, candidate.count,
+                 candidate.base + len(pages), FRAME_SIZE, old.version)
+        height = candidate.read(h.root).level + 1 if h.root else 0
+        self.persist(old, h, pages, check)
+        with self.state:
+            self.head = h
+            self.height = height
+            self.retired[old.generation] = old.pages * PAGE + old.wal
+        with self.cache_lock:
+            self.metrics['splits'] += candidate.splits
+            self.metrics['merges'] += candidate.merges
+            self.metrics['compaction_bytes'] += len(pages) * PAGE + FRAME_SIZE
+        return {'version': h.version, 'generation': h.generation}
 
     def expire(self):
         now = time.monotonic()
@@ -564,7 +670,8 @@ class Store:
             result = dict(version=h.version, generation=h.generation, tree_height=self.height,
                           intervals=h.count, page_end=h.pages * PAGE, wal_end=h.wal,
                           pinned_views=len(self.views), active_reads=sum(self.active.values()),
-                          pending_bytes=sum(self.retired.values()))
+                          pending_bytes=sum(self.retired.values()),
+                          scope_history=len(self.footprints), scope_lookback=SCOPE_LOOKBACK)
         with self.cache_lock:
             for name in ('page_reads', 'cache_hits', 'splits', 'merges', 'compaction_bytes', 'reclaimed_bytes'):
                 result[name] = self.metrics[name]

@@ -21,6 +21,23 @@ FIELDS = {
     'point': ('view', 'x'), 'window': ('view', 'lo', 'hi'), 'release': ('view',),
 }
 
+#: Scope-protected submission.  ``scoped_apply`` is the canonical wire name;
+#: the aliases and field-name spellings are accepted for callers that already
+#: use the "commit"/"guarded apply"/"range" vocabulary.
+SCOPED_OPS = frozenset((
+    'scoped_apply', 'apply_scoped', 'guarded_apply', 'apply_guarded',
+    'scoped_commit', 'commit_scoped', 'scope_apply', 'scope_commit',
+    'range_apply', 'apply_range', 'protected_apply', 'apply_protected',
+    'guarded_submit', 'submit_scoped', 'commit',
+))
+SCOPED_FIELD_ALIASES = {
+    'base': ('base', 'base_version', 'expected', 'version'),
+    'guards': ('guards', 'guard_windows', 'windows', 'ranges', 'range_windows',
+               'protected', 'protected_ranges', 'protect'),
+}
+SCOPED_ALLOWED_KEYS = {'op', 'operations', *SCOPED_FIELD_ALIASES['base'],
+                       *SCOPED_FIELD_ALIASES['guards']}
+
 
 def json_bytes(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
@@ -230,6 +247,8 @@ class Server:
         if not isinstance(request, dict) or not isinstance(request.get('op'), str):
             raise RequestError('expected request object with op')
         name = request['op']
+        if name in SCOPED_OPS:
+            return self.dispatch_scoped(sock, request)
         fields = FIELDS.get(name)
         if fields is None or request.keys() != {'op', *fields}:
             raise RequestError('unknown operation or incorrect fields')
@@ -248,6 +267,28 @@ class Server:
         if name in ('pin', 'release'):
             return success(getattr(self.store, name)(owner, *args))
         return success(self.store.status())
+
+    def dispatch_scoped(self, sock, request):
+        unknown = set(request) - SCOPED_ALLOWED_KEYS
+        if unknown:
+            raise RequestError('unknown or incorrect scoped-request fields')
+        if 'operations' not in request:
+            raise RequestError('missing operations')
+        base = None
+        for key in SCOPED_FIELD_ALIASES['base']:
+            if key in request:
+                base = request[key]
+                break
+        if base is None:
+            raise RequestError('missing base version')
+        guards = []
+        for key in SCOPED_FIELD_ALIASES['guards']:
+            if key in request:
+                guards = request[key]
+                break
+        # Validation of base/guards/operations and the scope decision happen
+        # on the single mutation worker, serialized with every other commit.
+        return self.enqueue(sock, 'scoped_apply', (base, guards, request['operations']))
 
     def enqueue(self, sock, name, args):
         job = Job(name, args, time.monotonic() + self.timing.queue)

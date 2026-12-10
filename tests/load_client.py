@@ -24,6 +24,28 @@ def main():
                 if call['compact']:
                     result.append(ok(client.request('compact')))
                 reply = result
+            elif call['role'] == 'scoped_wave':
+                # First batch of a wave goes through scope-protected commit
+                # with the fixed base and the batch's full window as guard.
+                version = call['base']
+                guard = call['guard']
+                batches = call['batches']
+                first_batch = batches[0]
+                result = [ok(client.request(
+                    call.get('op', 'scoped_apply'), base=call['base'],
+                    guards=[{'lo': guard[0], 'hi': guard[1]}], operations=first_batch))]
+                version = result[0]['version']
+                for batch in batches[1:]:
+                    result.append(ok(client.request('apply', expected=version, operations=batch)))
+                    version += 1
+                if call['compact']:
+                    result.append(ok(client.request('compact')))
+                reply = result
+            elif call['role'] == 'probe':
+                # A scope-protected revision that must be rejected by conflict.
+                reply = {'reply': client.request(
+                    call.get('op', 'scoped_apply'), base=call['base'],
+                    guards=call['guards'], operations=[call['operation']])}
             else:
                 transient = call.get('view') is None
                 pin = ok(client.request('pin')) if transient else {'view': call['view']}

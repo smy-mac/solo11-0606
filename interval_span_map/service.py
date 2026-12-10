@@ -17,9 +17,14 @@ from .store import Busy, Capacity, Corrupt, Deadline, Limits, RequestError, Stor
 MAX_FRAME = 1024 ** 2
 LENGTH = struct.Struct('>I')
 FIELDS = {
-    'apply': ('expected', 'operations'), 'compact': (), 'status': (), 'pin': (),
+    'apply': ('expected', 'operations'), 'compact': (), 'protect': (),
+    'enable_recovery': (), 'enable_protection': (), 'guard': (),
+    'status': (), 'pin': (),
     'point': ('view', 'x'), 'window': ('view', 'lo', 'hi'), 'release': ('view',),
 }
+MUTATION_OPS = {'apply', 'compact', 'protect', 'enable_recovery',
+                'enable_protection', 'guard'}
+PROTECT_ALIASES = {'enable_recovery', 'enable_protection', 'guard'}
 
 
 def json_bytes(value):
@@ -234,8 +239,9 @@ class Server:
         if fields is None or request.keys() != {'op', *fields}:
             raise RequestError('unknown operation or incorrect fields')
         args = tuple(request[key] for key in fields)
-        if name in ('apply', 'compact'):
-            return self.enqueue(sock, name, args)
+        if name in MUTATION_OPS:
+            canonical = 'protect' if name in PROTECT_ALIASES else name
+            return self.enqueue(sock, canonical, args)
         if name in ('point', 'window'):
             deadline = time.monotonic() + self.timing.query
             with self.query_lock:

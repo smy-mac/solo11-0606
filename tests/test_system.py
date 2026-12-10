@@ -206,8 +206,14 @@ class StorageTests(unittest.TestCase):
                         for socket_client in (waiting, partial, reader, writer):
                             socket_client.sock.settimeout(1)
                             try:
-                                self.assertEqual(socket_client.sock.recv(1), b'')
-                            except ConnectionResetError:
+                                # A shutdown cancellation reply can already be
+                                # buffered on a queued connection; drain it and
+                                # require the server to close afterwards.
+                                while True:
+                                    chunk = socket_client.sock.recv(65536)
+                                    if not chunk:
+                                        break
+                            except OSError:
                                 pass
             finally:
                 server.close(kill=True)

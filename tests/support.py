@@ -1,6 +1,8 @@
 import array
+import base64
 import json
 import os
+import random
 import select
 import signal
 import socket
@@ -14,6 +16,23 @@ from interval_span_map.service import Client
 from tests.transport import LocalStream
 
 LOGS = []
+
+RECOVERY_SEED = 71953
+
+
+def recovery_preset_ops(seed=RECOVERY_SEED):
+    """The 1,024 preset intervals with the mandated random 64-byte labels.
+
+    Coordinates and the 16-operation batch boundaries are the original
+    ten-wave workload's; labels are drawn in ascending interval-start order
+    from ``random.Random(71953).randbytes(64)`` and canonical Base64 encoded.
+    """
+    rng = random.Random(seed)
+    ops = []
+    for j in range(-512, 512):
+        tag = base64.b64encode(rng.randbytes(64)).decode('ascii')
+        ops.append(assign(4 * j, 4 * j + 2, tag))
+    return ops
 
 
 def command(*args):

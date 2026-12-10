@@ -21,8 +21,13 @@ LOW, HIGH = -(1 << 63), (1 << 63) - 1
 MIB = 1024 ** 2
 FRAME = struct.Struct('>4sI9Q32s')
 ROOT = struct.Struct('>4s7Q')
+GUARD_HEAD = struct.Struct('>4sQQQ')
 FRAME_SIZE = FRAME.size + 4
 ROOT_SIZE = ROOT.size + 4
+GUARD_HEAD_SIZE = GUARD_HEAD.size + 4
+GUARD_TOTAL = GUARD_HEAD_SIZE + PAGE + 4
+GUARD_NAME = 'GUARD'
+GUARD_NEXT = 'GUARD.next'
 NAME = re.compile(r'([1-9][0-9]{0,19})\.(pages|wal)')
 
 
@@ -107,6 +112,41 @@ def unseal(data, layout):
 
 
 @dataclass(frozen=True)
+class Guard:
+    """Recovery parity for every raw page of one committed generation.
+
+    ``parity`` is the XOR of the complete 4096-byte images of pages
+    1..``pages`` of ``generation``.  A single flipped page is reconstructed
+    as ``parity XOR XOR(every other page)``; the page's own CRC identifies
+    the unique damaged page.
+    """
+    generation: int
+    pages: int
+    version: int
+    parity: bytes
+
+    def encode(self):
+        head = seal(GUARD_HEAD.pack(b'ISG1', self.generation, self.pages, self.version))
+        return head + self.parity + struct.pack('>I', zlib.crc32(self.parity))
+
+
+def decode_guard(raw):
+    if len(raw) != GUARD_TOTAL:
+        raise Corrupt('guard size')
+    head = raw[:GUARD_HEAD.size]
+    stored_head_crc = struct.unpack('>I', raw[GUARD_HEAD.size:GUARD_HEAD_SIZE])[0]
+    if zlib.crc32(head) != stored_head_crc:
+        raise Corrupt('guard header checksum')
+    magic, generation, pages, version = GUARD_HEAD.unpack(head)
+    if magic != b'ISG1' or not generation or pages > (1 << 64) - 1:
+        raise Corrupt('guard header')
+    parity = raw[GUARD_HEAD_SIZE:GUARD_HEAD_SIZE + PAGE]
+    if zlib.crc32(parity) != struct.unpack('>I', raw[-4:])[0]:
+        raise Corrupt('guard parity checksum')
+    return Guard(generation, pages, version, parity)
+
+
+@dataclass(frozen=True)
 class Limits:
     intervals: int = 4096
     candidate_pages: int = 4096
@@ -163,6 +203,9 @@ class Store:
         self.failed = False
         self.closed = False
         self.phase = _phase
+        self.guard = None
+        self.hwm_bytes = 0
+        self.hwm_breakdown = None
         self.lockfd = self.dirfd = None
         try:
             self.dirfd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
@@ -202,6 +245,22 @@ class Store:
     def sync_dir(self):
         os.fsync(self.dirfd)
 
+    def note_hwm(self):
+        """Record the current logical-length sum if it sets a process HWM.
+
+        Called at every managed-file length transition (WAL/page appends,
+        guard/root publication, cleanup and reclamation), so the high-water
+        mark covers in-flight data, temp names and old/new generation
+        coexistence without relying on external sampling timing.
+        """
+        try:
+            found, total = self.inventory()
+        except (Capacity, Corrupt, OSError):
+            return
+        if total > self.hwm_bytes:
+            self.hwm_bytes = total
+            self.hwm_breakdown = {name: size for name, size in found.items()}
+
     def inventory(self):
         found = {}
         total = 0
@@ -213,7 +272,8 @@ class Store:
                     # A concurrent status scan can race retired-file unlink or root rename.
                     continue
                 if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or
-                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next') and not NAME.fullmatch(entry.name)):
+                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next', GUARD_NAME, GUARD_NEXT)
+                        and not NAME.fullmatch(entry.name)):
                     raise Corrupt('unexpected directory entry: ' + entry.name)
                 found[entry.name] = s.st_size
                 total += s.st_size
@@ -221,6 +281,8 @@ class Store:
                     raise Capacity('managed directory limit')
         if found.get('LOCK') != 0 or any(found.get(n, 0) > ROOT_SIZE for n in ('ROOT', 'ROOT.next')):
             raise Corrupt('metadata size')
+        if found.get(GUARD_NAME, 0) not in (0, GUARD_TOTAL):
+            raise Corrupt('guard size')
         if any(size > self.limits.wal for name, size in found.items() if name.endswith('.wal')):
             raise Corrupt('WAL size')
         return found, total
@@ -246,6 +308,11 @@ class Store:
                 self.cache.popitem(last=False)
         return node
 
+    def load_guard(self, found):
+        if GUARD_NAME not in found:
+            return None
+        return decode_guard((self.path / GUARD_NAME).read_bytes())
+
     def open(self, deadline):
         found, _ = self.inventory()
         if 'ROOT' not in found:
@@ -255,6 +322,7 @@ class Store:
             self.persist(None, head, [], lambda: check_time(deadline))
             self.head = head
             self.height = 0
+            self.guard = None
             return
         magic, *values = unseal((self.path / 'ROOT').read_bytes(), ROOT)
         h = Head(*values)
@@ -264,6 +332,12 @@ class Store:
                 found.get(pages.name, -1) < h.pages * PAGE or found.get(wal.name, -1) < h.wal or
                 h.count > self.limits.intervals or h.checkpoint > h.version):
             raise Corrupt('root bounds or committed file truncated')
+        guard = self.load_guard(found)
+        self.guard = guard
+        # A protected directory may carry exactly one flipped complete page.
+        # Repair it from the XOR parity before the strict log/tree validation.
+        if guard is not None and guard.generation == h.generation and guard.pages == h.pages:
+            self.recover_damaged_pages(h, guard, deadline)
         self.validate_log(h, pages, wal, deadline)
         self.height = self.validate_tree(h, deadline)
         # Every committed byte is checked before the first repair or unlink.
@@ -272,10 +346,97 @@ class Store:
                 with path.open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        for name in found.keys() - {'LOCK', 'ROOT', pages.name, wal.name}:
+        keep = {'LOCK', 'ROOT', GUARD_NAME, pages.name, wal.name}
+        for name in found.keys() - keep:
             (self.path / name).unlink()
         self.sync_dir()
         self.head = h
+        if guard is not None and (guard.generation != h.generation or guard.pages != h.pages):
+            # The guard described a transaction that ROOT did not commit (a
+            # crash between GUARD and ROOT publication).  ROOT is the sole
+            # authority and every committed page just validated, so rebuild
+            # the parity for the authoritative generation and persist it.
+            parity = self.xor_page_range(h, 1, h.pages, deadline)
+            rebuilt = Guard(h.generation, h.pages, h.version, parity)
+            self.install_guard(rebuilt, lambda: check_time(deadline))
+            self.guard = rebuilt
+        self.note_hwm()
+
+    def xor_page_range(self, h, first, last, deadline=None):
+        """XOR the raw images of pages ``first..last`` (1-based) in gen h."""
+        acc = 0
+        with self.file(h.generation, 'pages').open('rb', buffering=0) as f:
+            for ident in range(first, last + 1):
+                if deadline is not None:
+                    check_time(deadline)
+                data = os.pread(f.fileno(), PAGE, (ident - 1) * PAGE)
+                if len(data) != PAGE:
+                    raise Corrupt('committed page truncated')
+                acc ^= int.from_bytes(data, 'big')
+        return acc.to_bytes(PAGE, 'big')
+
+    def install_guard(self, guard, check, phase_name='guard_half'):
+        """Atomically publish a guard record and persist its directory entry."""
+        payload = guard.encode()
+        check()
+        with (self.path / GUARD_NEXT).open('xb', buffering=0) as f:
+            self.write_phase(f, payload, phase_name)
+            os.fsync(f.fileno())
+        self.note_hwm()  # GUARD.next coexists with the previous GUARD
+        os.replace(self.path / GUARD_NEXT, self.path / GUARD_NAME)
+        self.sync_dir()
+        self.note_hwm()
+
+    def recover_damaged_pages(self, h, guard, deadline):
+        """Find the unique CRC-bad committed page and restore it from parity."""
+        path = self.file(h.generation, 'pages')
+        bad = []
+        with path.open('rb', buffering=0) as f:
+            for ident in range(1, h.pages + 1):
+                check_time(deadline)
+                data = os.pread(f.fileno(), PAGE, (ident - 1) * PAGE)
+                if len(data) != PAGE:
+                    raise Corrupt('committed page truncated')
+                if zlib.crc32(data[:-4]) != struct.unpack('>I', data[-4:])[0]:
+                    bad.append(ident)
+        if not bad:
+            return 0
+        if len(bad) != 1:
+            raise Corrupt(f'{len(bad)} data pages damaged; single-page recovery refuses')
+        ident = bad[0]
+        if self.phase:
+            self.phase('recovery_before_restore')
+        # restored = parity XOR XOR(all pages except the damaged one); the
+        # damaged page itself is never read into the reconstruction.
+        acc = int.from_bytes(guard.parity, 'big')
+        with path.open('rb', buffering=0) as f:
+            for other in range(1, h.pages + 1):
+                if other == ident:
+                    continue
+                check_time(deadline)
+                data = os.pread(f.fileno(), PAGE, (other - 1) * PAGE)
+                if len(data) != PAGE:
+                    raise Corrupt('committed page truncated during recovery')
+                acc ^= int.from_bytes(data, 'big')
+        restored = acc.to_bytes(PAGE, 'big')
+        node = decode(restored, h.generation, ident)
+        if encode(h.generation, ident, node) != restored:
+            raise Corrupt('reconstructed page failed canonical verification')
+        with path.open('r+b', buffering=0) as f:
+            f.seek((ident - 1) * PAGE)
+            if self.phase:
+                mid = PAGE // 2
+                write(f, restored[:mid])
+                self.phase('recovery_restore_half')
+                write(f, restored[mid:])
+            else:
+                write(f, restored)
+            os.fsync(f.fileno())
+        if self.phase:
+            self.phase('recovery_after_rewrite')
+        with self.cache_lock:
+            self.metrics['recovery_repairs'] += 1
+        return 1
 
     def validate_log(self, h, pages, wal, deadline):
         root = end = count = 0
@@ -343,13 +504,19 @@ class Store:
         base_wal = old.wal if same else 0
         found, size = self.inventory()
         ceiling = self.limits.admission if same else self.limits.disk
-        if (size + len(data) * PAGE + FRAME_SIZE + ROOT_SIZE > min(ceiling, self.limits.disk) or
-                len(found) + 1 + (0 if same else 2) > self.limits.files or new.wal > self.limits.wal):
+        guarded = self.guard is not None
+        guard_files = 1 if guarded else 0  # GUARD.next coexists with GUARD
+        guard_bytes = GUARD_TOTAL if guarded else 0
+        if (size + len(data) * PAGE + FRAME_SIZE + ROOT_SIZE + guard_bytes > min(ceiling, self.limits.disk) or
+                len(found) + 1 + (0 if same else 2) + guard_files > self.limits.files or
+                new.wal > self.limits.wal):
             raise Capacity('commit reservation')
         digest = hashlib.sha256()
+        parity_acc = 0
         for page in data:
             check()
             digest.update(page)
+            parity_acc ^= int.from_bytes(page, 'big')
         frame = seal(FRAME.pack(b'ISW1', FRAME_SIZE, new.generation, base_wal // FRAME_SIZE,
                                 old.version if same else new.version, new.version, old.root if same else 0,
                                 new.root, first, new.pages, new.count, digest.digest()))
@@ -367,15 +534,31 @@ class Store:
                     else:
                         write(f, page)
                 os.fsync(f.fileno())
+            self.note_hwm()
             if not same:
                 self.sync_dir()
             if self.phase:
                 self.phase(stage + '_before_publish')
+            if guarded:
+                # The guard always describes the head this transaction is
+                # about to publish: extend the XOR parity by the appended
+                # pages for a same-generation write, or start fresh for a
+                # compacted generation whose pages are all in ``data``.
+                if same:
+                    new_parity = (int.from_bytes(self.guard.parity, 'big')
+                                  ^ parity_acc).to_bytes(PAGE, 'big')
+                else:
+                    new_parity = parity_acc.to_bytes(PAGE, 'big')
+                new_guard = Guard(new.generation, new.pages, new.version, new_parity)
+                self.install_guard(new_guard, check, stage + '_guard_half')
+                self.guard = new_guard
             with (self.path / 'ROOT.next').open('xb', buffering=0) as f:
                 write(f, new.encode())
                 os.fsync(f.fileno())
+            self.note_hwm()  # ROOT and the fully written ROOT.next coexist
             os.replace(self.path / 'ROOT.next', self.path / 'ROOT')
             self.sync_dir()
+            self.note_hwm()
             if self.phase:
                 self.phase(stage + '_after_publish')
         except BaseException as exc:
@@ -402,6 +585,31 @@ class Store:
 
     def compact(self, *, deadline=float('inf')):
         return self.mutate(None, None, deadline)
+
+    def protect(self, *, deadline=float('inf')):
+        """Enable single-page recovery for the current committed generation.
+
+        The logical version and the visible interval state are untouched.
+        The guard parity is built from every committed page; later writes
+        and compactions refresh it inside their publish transaction, and the
+        GUARD file makes the protection survive restart.
+        """
+        with self.mutation_lock(deadline):
+            self.available()
+            check = lambda: check_time(deadline)
+            check()
+            h = self.head
+            found, total = self.inventory()
+            if len(found) + 1 > self.limits.files or total + GUARD_TOTAL > self.limits.disk:
+                raise Capacity('protection reservation')
+            parity = self.xor_page_range(h, 1, h.pages, deadline)
+            guard = Guard(h.generation, h.pages, h.version, parity)
+            self.install_guard(guard, check)
+            with self.state:
+                self.guard = guard
+                self.metrics['protection_enables'] += 1
+            return {'version': h.version, 'generation': h.generation,
+                    'protected': True, 'guard_pages': h.pages}
 
     @contextlib.contextmanager
     def mutation_lock(self, deadline):
@@ -542,6 +750,7 @@ class Store:
                 for suffix in ('pages', 'wal'):
                     self.file(gen, suffix).unlink()
                 self.sync_dir()
+                self.note_hwm()
                 with self.state:
                     reclaimed = self.retired.pop(gen)
                 with self.cache_lock:
@@ -561,14 +770,25 @@ class Store:
             self.available()
             self.expire()
             h = self.head
+            guard = self.guard
             result = dict(version=h.version, generation=h.generation, tree_height=self.height,
                           intervals=h.count, page_end=h.pages * PAGE, wal_end=h.wal,
                           pinned_views=len(self.views), active_reads=sum(self.active.values()),
-                          pending_bytes=sum(self.retired.values()))
+                          pending_bytes=sum(self.retired.values()),
+                          protected=guard is not None,
+                          guard_generation=guard.generation if guard is not None else 0,
+                          guard_pages=guard.pages if guard is not None else 0)
         with self.cache_lock:
-            for name in ('page_reads', 'cache_hits', 'splits', 'merges', 'compaction_bytes', 'reclaimed_bytes'):
+            for name in ('page_reads', 'cache_hits', 'splits', 'merges', 'compaction_bytes',
+                         'reclaimed_bytes', 'recovery_repairs', 'protection_enables'):
                 result[name] = self.metrics[name]
-        result['managed_bytes'] = self.inventory()[1]
+        found, managed = self.inventory()
+        result['managed_bytes'] = managed
+        if managed > self.hwm_bytes:
+            self.hwm_bytes = managed
+            self.hwm_breakdown = dict(found)
+        result['hwm_bytes'] = self.hwm_bytes
+        result['hwm_breakdown'] = self.hwm_breakdown
         return result
 
 

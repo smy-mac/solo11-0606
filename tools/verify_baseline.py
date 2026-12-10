@@ -230,7 +230,7 @@ def environment():
 
 
 def timeout(*_):
-    raise TimeoutError('600-second baseline deadline')
+    raise TimeoutError('1800-second baseline deadline')
 
 
 def main():
@@ -246,7 +246,7 @@ def main():
                   rss_scope='Direct wait4 ru_maxrss for the serving PID, from start to exit. Linux KiB; Darwin bytes divided by 1024.')
     check = 'source path and offline build'
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(600)
+    signal.alarm(1800)
     try:
         assert Path(interval_span_map.__file__).resolve().is_relative_to(ROOT), interval_span_map.__file__
         report['engine_source'] = str(Path(interval_span_map.__file__).resolve())
@@ -276,6 +276,22 @@ def main():
             finally:
                 os.chdir(previous)
             report['checks'].append(dict(name=check, passed=True))
+            check = 'single-page recovery acceptance and protected HWM cost comparison'
+            capture(command('-m', 'tools.verify_recovery'), cwd=copy,
+                    name='recovery_cost', timeout=900, report=report)
+            recovery_output = report['recovery_cost']['stdout'].strip().splitlines()
+            recovery_report = json.loads(recovery_output[-1])
+            report['recovery_report'] = {
+                key: recovery_report.get(key)
+                for key in ('kind', 'seed', 'budget_bytes', 'passed', 'failures', 'paired')}
+            recovery_detail = 'paired server HWM deltas: ' + ', '.join(
+                f"round {pair['round']}: +{pair['server_delta']}B "
+                f"(poll +{pair.get('poll_delta', pair.get('delta'))}B)"
+                for pair in recovery_report.get('paired', []))
+            report['checks'].append(dict(name=check, passed=bool(recovery_report.get('passed')),
+                                         detail=recovery_detail))
+            if not recovery_report.get('passed'):
+                raise AssertionError(recovery_report.get('failures'))
             measured = report['rounds'][WARMUP:]
             report['workload']['operations_per_measured_round'] = {k: measured[0][k] for k in ('batches','queries','compactions')}
             measurements = [dict(name='throughput', value=statistics.median(r['batches_s'] for r in measured), unit='batches/s'),

@@ -205,10 +205,19 @@ class StorageTests(unittest.TestCase):
                         self.assertLess(time.monotonic() - start, 3)
                         for socket_client in (waiting, partial, reader, writer):
                             socket_client.sock.settimeout(1)
+                            saw_eof = False
                             try:
-                                self.assertEqual(socket_client.sock.recv(1), b'')
+                                while True:
+                                    chunk = socket_client.sock.recv(4096)
+                                    if not chunk:
+                                        saw_eof = True
+                                        break
                             except ConnectionResetError:
-                                pass
+                                saw_eof = True
+                            # The service force-exited with 124, so every client
+                            # connection must be gone. A shutdown error frame may
+                            # already be buffered ahead of the FIN; drain it first.
+                            self.assertTrue(saw_eof, 'client connection was not torn down')
             finally:
                 server.close(kill=True)
             with Service(data) as recovered, recovered.client() as c:

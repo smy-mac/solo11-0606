@@ -19,6 +19,8 @@ LENGTH = struct.Struct('>I')
 FIELDS = {
     'apply': ('expected', 'operations'), 'compact': (), 'status': (), 'pin': (),
     'point': ('view', 'x'), 'window': ('view', 'lo', 'hi'), 'release': ('view',),
+    'checkpoint_save': ('name',), 'checkpoint_open': ('name',),
+    'checkpoint_delete': ('name',),
 }
 
 
@@ -245,8 +247,10 @@ class Server:
             finally:
                 with self.query_lock:
                     self.query_deadlines.pop(sock, None)
-        if name in ('pin', 'release'):
+        if name in ('pin', 'release', 'checkpoint_open'):
             return success(getattr(self.store, name)(owner, *args))
+        if name in ('checkpoint_save', 'checkpoint_delete'):
+            return success(getattr(self.store, name)(*args))
         return success(self.store.status())
 
     def enqueue(self, sock, name, args):

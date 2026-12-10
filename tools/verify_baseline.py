@@ -4,7 +4,6 @@ import json
 import math
 import os
 import platform
-import random
 import select
 import shutil
 import signal
@@ -21,35 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import interval_span_map
-from tests.support import LOGS, Service, assign, clear, command, expected_point, expected_window, ok
-
-SEED = 71953
-REPETITIONS = 3
-WARMUP = 1
-
+from tests.support import LOGS, Service, command, expected_point, expected_window, ok
+from tests.workload_spec import REPETITIONS, SEED, WARMUP, plan
 
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-
-
-def plan():
-    tags = ('YQ==', 'Yg==')
-    preload = [assign(4*j, 4*j+2, tags[j % 2]) for j in range(-512, 512)]
-    rng = random.Random(SEED)
-    waves = []
-    for wave in range(10):
-        j = -512 + wave * 3 * 32
-        a = j * 4
-        r = rng.randrange(8)
-        lo, hi = a+32+r, a+48+r
-        waves.append({'batches': [[assign(a, a+126, tags[j % 2])], [clear(lo, hi)],
-                                  [assign(lo, hi, tags[j % 2]), assign(a+112, a+120, tags[1-j % 2])]],
-                      'compact': wave in (4, 9),
-                      'queries': [dict(op='point', x=lo), dict(op='point', x=a+116),
-                                  dict(op='window', lo=a-6, hi=a+134),
-                                  dict(op='window', lo=a-100, hi=a+226)]})
-    return {'preload': preload, 'waves': waves,
-            'barriers': ['preload', 'pin_old', ['writer', 'old_reader'], 'latest_reader', 'release_old']}
 
 
 class LoadClient:
@@ -230,7 +205,7 @@ def environment():
 
 
 def timeout(*_):
-    raise TimeoutError('600-second baseline deadline')
+    raise TimeoutError('1200-second offline verification deadline')
 
 
 def main():
@@ -246,7 +221,7 @@ def main():
                   rss_scope='Direct wait4 ru_maxrss for the serving PID, from start to exit. Linux KiB; Darwin bytes divided by 1024.')
     check = 'source path and offline build'
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(600)
+    signal.alarm(1200)
     try:
         assert Path(interval_span_map.__file__).resolve().is_relative_to(ROOT), interval_span_map.__file__
         report['engine_source'] = str(Path(interval_span_map.__file__).resolve())
@@ -286,6 +261,31 @@ def main():
                 check = 'formal TCP loopback transport'
                 raise RuntimeError('Socketpair diagnostic mode does not certify the TCP baseline')
             report['measurements'] = measurements
+
+            check = ('named checkpoints: save/open/delete semantics, seed-71953 hybrid load '
+                     'with name reopen between reorganizations, 2 MiB sampled space gate, '
+                     'restart continuation, SIGKILL durability matrix, corruption refusal and '
+                     'two-client same-name re-save reclaim')
+            ckpt_report_path = scratch / 'checkpoint_report.json'
+            capture(command(str(copy / 'tools' / 'verify_checkpoints.py'),
+                            '--report', str(ckpt_report_path)),
+                    cwd=copy, name='checkpoints', timeout=420, report=report)
+            ckpt_report = json.loads(ckpt_report_path.read_text())
+            assert ckpt_report.get('passed') is True, ckpt_report.get('failure')
+            ckpt_measured = [item for item in ckpt_report['rounds'] if not item['warmup']]
+            assert len(ckpt_measured) == REPETITIONS
+            assert all(item['oracle_ok'] for item in ckpt_report['rounds'])
+            assert all(item['max_bytes'] <= 2097152 for item in ckpt_measured), \
+                [item['max_bytes'] for item in ckpt_measured]
+            assert ckpt_report['resave_reclaim']['reclaim']['observed_seconds'] <= 5.0
+            assert len(ckpt_report['chaos']) == 6
+            assert ckpt_report['corruption']['scene_preserved'] is True
+            report['checkpoint_acceptance'] = ckpt_report
+            report['checks'].append(dict(
+                name=check, passed=True,
+                measured_max_bytes=ckpt_report['measured_max_bytes'],
+                disk_limit=2097152,
+                reclaim_seconds=ckpt_report['resave_reclaim']['reclaim']['observed_seconds']))
     except Exception as exc:
         report['checks'].append(dict(name=check, passed=False, detail=str(exc)))
         report['failure_traceback'] = traceback.format_exc()

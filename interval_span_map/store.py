@@ -24,6 +24,18 @@ ROOT = struct.Struct('>4s7Q')
 FRAME_SIZE = FRAME.size + 4
 ROOT_SIZE = ROOT.size + 4
 NAME = re.compile(r'([1-9][0-9]{0,19})\.(pages|wal)')
+ROOM = re.compile(r'import-([0-9a-f]{32})\.room')
+SIDE = re.compile(r'import-([0-9a-f]{32})\.room\.(done|cancel)')
+META = struct.Struct('>4s16sqqQ')
+RECORD = struct.Struct('>4s16sQI')
+MARK = struct.Struct('>QQQ')
+META_SIZE = META.size + 4
+RECORD_SIZE = RECORD.size + 4
+MAX_SHARDS = 32
+MAX_CHUNK = 32
+SLOT = MAX_CHUNK * 82
+CHUNK_MAGIC = b'ISC1'
+MARK_MAGIC = b'ISU1'
 
 
 class RequestError(Exception):
@@ -50,6 +62,10 @@ class Unknown(RequestError):
     code = 'result_unknown'
 
 
+class ImportGone(RequestError):
+    code = 'import_unknown'
+
+
 def coordinate(value):
     if type(value) is not int or not LOW <= value <= HIGH:
         raise RequestError('expected int64 coordinate')
@@ -60,6 +76,26 @@ def bounds(lo, hi):
     if coordinate(lo) > coordinate(hi):
         raise RequestError('reversed interval')
     return lo, hi
+
+
+def span(lo, hi):
+    """Validate a non-empty half-open window."""
+    lo, hi = bounds(lo, hi)
+    if lo >= hi:
+        raise RequestError('empty window')
+    return lo, hi
+
+
+def tag(value):
+    if not isinstance(value, str) or len(value) > 88:
+        raise RequestError('expected bounded Base64')
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise RequestError('invalid Base64') from exc
+    if len(raw) > 64 or base64.b64encode(raw).decode('ascii') != value:
+        raise RequestError('noncanonical Base64 or oversized tag')
+    return raw
 
 
 def operations(items):
@@ -73,18 +109,29 @@ def operations(items):
         if item.keys() != ({'op', 'lo', 'hi', 'tag'} if assign else {'op', 'lo', 'hi'}):
             raise RequestError('operation fields')
         lo, hi = bounds(item['lo'], item['hi'])
-        tag = None
+        tag_value = None
         if assign:
-            text = item['tag']
-            if not isinstance(text, str) or len(text) > 88:
-                raise RequestError('expected bounded Base64')
-            try:
-                tag = base64.b64decode(text, validate=True)
-            except (ValueError, binascii.Error) as exc:
-                raise RequestError('invalid Base64') from exc
-            if len(tag) > 64 or base64.b64encode(tag).decode('ascii') != text:
-                raise RequestError('noncanonical Base64 or oversized tag')
-        result.append((lo, hi, tag))
+            tag_value = tag(item['tag'])
+        result.append((lo, hi, tag_value))
+    return result
+
+
+def chunks(value):
+    """Validate one shard: numbered intervals inside the declared window."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_CHUNK:
+        raise RequestError('expected 1 to %d intervals per shard' % MAX_CHUNK)
+    result = []
+    for item in value:
+        if not isinstance(item, dict) or item.get('op') not in ('assign', 'clear'):
+            raise RequestError('expected assign or clear')
+        assign = item['op'] == 'assign'
+        if item.keys() != ({'op', 'lo', 'hi', 'tag'} if assign else {'op', 'lo', 'hi'}):
+            raise RequestError('interval fields')
+        lo, hi = bounds(item['lo'], item['hi'])
+        if lo == hi:
+            raise RequestError('empty interval')
+        tag_value = tag(item['tag']) if assign else None
+        result.append((lo, hi, tag_value))
     return result
 
 
@@ -138,6 +185,27 @@ class Head:
         return seal(ROOT.pack(b'ISR1', *vars(self).values()))
 
 
+@dataclass
+class ImportSession:
+    """Durable staging state for one resumable segmented import."""
+    token: str
+    lo: int
+    hi: int
+    total: int
+    shards: dict
+    pending: int = 0
+    publishing: bool = False
+
+
+def room_bytes(total):
+    """Logical size of a staging room: metadata, per-shard index and fixed slots."""
+    return META_SIZE + (RECORD_SIZE + SLOT) * total
+
+
+def room_name(token):
+    return f'import-{token}.room'
+
+
 def write(f, data):
     view = memoryview(data)
     while view:
@@ -154,16 +222,19 @@ class Store:
         self.path.mkdir(parents=True, exist_ok=True)
         self.state = threading.Lock()
         self.writer = threading.Lock()
+        self.imports_lock = threading.Lock()
         self.cache_lock = threading.Lock()
         self.cache = collections.OrderedDict()
         self.metrics = collections.Counter()
         self.views = {}
         self.active = collections.Counter()
         self.retired = {}
+        self.imports = {}
         self.failed = False
         self.closed = False
         self.phase = _phase
         self.lockfd = self.dirfd = None
+        self._master = False
         try:
             self.dirfd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
             flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -180,8 +251,10 @@ class Store:
                 fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise Busy('data directory locked') from exc
+            self._master = True
             self.open(time.monotonic() + 45)
         except BaseException:
+            self._master = False
             self.close()
             raise
 
@@ -195,9 +268,10 @@ class Store:
         """Close after callers have stopped issuing operations and joined their readers."""
         if not self.closed:
             self.closed = True
-            for fd in (self.lockfd, self.dirfd):
-                if fd is not None:
-                    os.close(fd)
+            if self._master:
+                for fd in (self.lockfd, self.dirfd):
+                    if fd is not None:
+                        os.close(fd)
 
     def sync_dir(self):
         os.fsync(self.dirfd)
@@ -213,7 +287,9 @@ class Store:
                     # A concurrent status scan can race retired-file unlink or root rename.
                     continue
                 if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or
-                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next') and not NAME.fullmatch(entry.name)):
+                        entry.name not in ('LOCK', 'ROOT', 'ROOT.next') and not NAME.fullmatch(entry.name)
+                        and not ROOM.fullmatch(entry.name)
+                        and not SIDE.fullmatch(entry.name)):
                     raise Corrupt('unexpected directory entry: ' + entry.name)
                 found[entry.name] = s.st_size
                 total += s.st_size
@@ -272,8 +348,15 @@ class Store:
                 with path.open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        for name in found.keys() - {'LOCK', 'ROOT', pages.name, wal.name}:
-            (self.path / name).unlink()
+        other = found.keys() - {'LOCK', 'ROOT', pages.name, wal.name}
+        rooms = [name for name in other if ROOM.fullmatch(name)]
+        for name in rooms:
+            self.recover_import(name, h)
+        for name in other - set(rooms):
+            try:
+                (self.path / name).unlink()
+            except FileNotFoundError:
+                pass
         self.sync_dir()
         self.head = h
 
@@ -528,6 +611,335 @@ class Store:
                         entries.append([max(start, lo), min(end, hi), base64.b64encode(tag).decode()])
             check_time(deadline)
             return {'version': h.version, 'intervals': entries}
+
+    def clean_token(self, value):
+        if not isinstance(value, str) or len(value) != 32 or any(c not in '0123456789abcdef' for c in value):
+            raise RequestError('expected 32 lowercase hex token')
+        return value
+
+    def import_room(self, token):
+        return self.path / room_name(token)
+
+    def read_import_meta(self, token):
+        try:
+            with self.import_room(token).open('rb', buffering=0) as f:
+                data = f.read(META_SIZE)
+        except FileNotFoundError as exc:
+            raise ImportGone('unknown or consumed import') from exc
+        if len(data) != META_SIZE:
+            raise Corrupt('import metadata length')
+        return unseal(data, META)
+
+    def shard_record(self, raw, crc, bit):
+        return seal(RECORD.pack(MARK_MAGIC, raw, crc, bit))
+
+    def import_offset(self, session, index):
+        """Payload first; its seal is written last so a torn slot stays unconfirmed."""
+        return META_SIZE + index * (SLOT + RECORD_SIZE)
+
+    def open_import(self, name, head):
+        """Reconcile one staging room against the durable authority."""
+        token = ROOM.fullmatch(name).group(1)
+        meta = self.read_import_meta(token)
+        magic, raw_token, lo, hi, total = meta
+        if magic != CHUNK_MAGIC or raw_token != bytes.fromhex(token) or total < 1 or lo >= hi:
+            raise Corrupt('import metadata bounds')
+        if (self.path / name).stat().st_size != room_bytes(total):
+            raise Corrupt('import room size')
+        room = self.import_room(token)
+        done = self.path / (name + '.done')
+        # A publish marker settles whether a window landed. Versions increase by
+        # one per commit, so a marker at or below authority committed; above it
+        # means the crash landed between intent and commit and the list may republish.
+        if done.exists():
+            data = done.read_bytes()
+            if len(data) != MARK.size + 4:
+                raise Corrupt('import publish marker length')
+            gen, version, root = unseal(data, MARK)
+            if version <= head.version:
+                self.discard_import(token)
+                return
+            (self.path / (name + '.done')).unlink()
+            self.sync_dir()
+        elif (self.path / (name + '.cancel')).exists():
+            self.discard_import(token)
+            return
+        session = ImportSession(token, lo, hi, total, {})
+        bitmask = 0
+        raw = bytes.fromhex(token)
+        with room.open('r+b', buffering=0) as f:
+            for index in range(total):
+                offset = self.import_offset(session, index)
+                f.seek(offset)
+                piece = f.read(SLOT)
+                f.seek(offset + SLOT)
+                marker = f.read(RECORD_SIZE)
+                try:
+                    magic, raw_token, crc, bit = unseal(marker, RECORD)
+                except Corrupt:
+                    # A torn index was never confirmed; reset the whole slot.
+                    f.seek(offset)
+                    write(f, bytes(SLOT + RECORD_SIZE))
+                    continue
+                if raw_token != raw or magic != MARK_MAGIC:
+                    raise Corrupt('import record index')
+                if not bit & (1 << index):
+                    # An in-flight upload may have left payload bytes behind.
+                    f.seek(offset)
+                    write(f, bytes(SLOT))
+                    continue
+                if not any(piece) or zlib.crc32(piece) != crc:
+                    raise Corrupt('import staging data')
+                session.shards[index] = piece
+                bitmask |= 1 << index
+                f.seek(offset + SLOT)
+                write(f, self.shard_record(raw, crc, bitmask))
+            os.fsync(f.fileno())
+        session.pending = len(session.shards)
+        with self.imports_lock:
+            self.imports[token] = session
+
+    def discard_import(self, token):
+        for suffix in ('', '.done', '.cancel'):
+            try:
+                (self.path / (room_name(token) + suffix)).unlink()
+            except FileNotFoundError:
+                pass
+        self.sync_dir()
+
+    def recover_import(self, name, head):
+        self.open_import(name, head)
+
+    def import_begin(self, window, total, deadline=float('inf')):
+        if not isinstance(window, dict) or window.keys() != {'lo', 'hi'}:
+            raise RequestError('import window fields')
+        lo, hi = span(window['lo'], window['hi'])
+        if type(total) is not int or not 1 <= total <= MAX_SHARDS:
+            raise RequestError('expected 1 to %d shards' % MAX_SHARDS)
+        check_time(deadline)
+        room_size = room_bytes(total)
+        found, size = self.inventory()
+        if (len(found) + 1 > self.limits.files or size + room_size > self.limits.disk):
+            raise Capacity('import reservation')
+        import secrets
+        while True:
+            token = secrets.token_hex(16)
+            with self.imports_lock:
+                if token in self.imports:
+                    continue
+            try:
+                f = self.import_room(token).open('xb', buffering=0)
+            except FileExistsError:
+                continue
+            break
+        try:
+            with f:
+                write(f, seal(META.pack(CHUNK_MAGIC, bytes.fromhex(token), lo, hi, total)))
+                for _ in range(total):
+                    write(f, bytes(SLOT))
+                    write(f, self.shard_record(bytes.fromhex(token), 0, 0))
+                os.fsync(f.fileno())
+            self.sync_dir()
+            session = ImportSession(token, lo, hi, total, {})
+            with self.imports_lock:
+                self.imports[token] = session
+            return {'import': token, 'lo': lo, 'hi': hi, 'shards': total, 'version': self.head.version}
+        except BaseException:
+            try:
+                self.import_room(token).unlink()
+                self.sync_dir()
+            except OSError:
+                pass
+            raise
+
+    def import_put(self, token, index, intervals, deadline=float('inf')):
+        token = self.clean_token(token)
+        if type(index) is not int or not 0 <= index < MAX_SHARDS:
+            raise RequestError('shard index out of range')
+        items = chunks(intervals)
+        check_time(deadline)
+        with self.imports_lock:
+            session = self.imports.get(token)
+        if session is None:
+            raise ImportGone('unknown or consumed import')
+        if index >= session.total:
+            raise RequestError('shard index beyond declared count')
+        for lo, hi, _ in items:
+            if not session.lo <= lo < hi <= session.hi:
+                raise RequestError('interval outside import window')
+        piece = bytearray()
+        for lo, hi, value in items:
+            piece.append(2 if value is not None else 1)
+            piece += struct.pack('>qq', lo, hi)
+            if value is not None:
+                piece += bytes([len(value)]) + value + bytes(64 - len(value))
+        if len(piece) > SLOT:
+            raise Capacity('shard payload exceeds slot capacity')
+        piece += bytes(SLOT - len(piece))
+        piece = bytes(piece)
+        bit = 1 << index
+        with self.imports_lock:
+            if self.imports.get(token) is not session or session.publishing:
+                raise ImportGone('import is being published or consumed')
+            previous = session.shards.get(index)
+            if previous is not None:
+                if previous == piece:
+                    return {'import': token, 'index': index, 'confirmed': sorted(session.shards)}
+                raise Conflict('shard content changed')
+            check_time(deadline)
+            bitmask = sum(1 << number for number in session.shards) | bit
+            with self.import_room(token).open('r+b', buffering=0) as f:
+                offset = self.import_offset(session, index)
+                # Payload first; the sealed index is written last and commits the shard.
+                f.seek(offset)
+                write(f, piece)
+                self.write_phase(f, bytes(SLOT - len(piece)), 'import_stage_half')
+                f.seek(offset + SLOT)
+                write(f, self.shard_record(bytes.fromhex(token), zlib.crc32(piece), bitmask))
+                os.fsync(f.fileno())
+            session.shards[index] = piece
+            session.pending += 1
+        return {'import': token, 'index': index, 'confirmed': sorted(session.shards)}
+
+    def import_state(self, token, deadline=float('inf')):
+        token = self.clean_token(token)
+        check_time(deadline)
+        with self.imports_lock:
+            session = self.imports.get(token)
+            if session is None:
+                raise ImportGone('unknown or consumed import')
+            return {'import': token, 'confirmed': sorted(session.shards), 'shards': session.total,
+                    'lo': session.lo, 'hi': session.hi, 'pending': session.pending}
+
+    def import_cancel(self, token, deadline=float('inf')):
+        token = self.clean_token(token)
+        check_time(deadline)
+        with self.imports_lock:
+            session = self.imports.get(token)
+            if session is None or session.publishing:
+                raise ImportGone('unknown, consumed or publishing import')
+            del self.imports[token]
+        # Durable intent first: the marker survives a crash before the unlink.
+        with (self.path / (room_name(token) + '.cancel')).open('xb', buffering=0) as f:
+            os.fsync(f.fileno())
+        self.sync_dir()
+        self.discard_import(token)
+        return {'import': token, 'cancelled': True}
+
+    def import_publish(self, token, expected, deadline=float('inf')):
+        token = self.clean_token(token)
+        if type(expected) is not int or not 0 <= expected < (1 << 64) - 1:
+            raise RequestError('expected unsigned version below exhaustion')
+        check_time(deadline)
+        with self.mutation_lock(deadline):
+            self.available()
+            old = self.head
+            check = lambda: check_time(deadline)
+            check()
+            # Reading the version before the import lock keeps an incomplete
+            # or stale attempt a plain conflict that leaves shards untouched.
+            if expected != old.version:
+                raise Conflict('version changed')
+            with self.imports_lock:
+                session = self.imports.get(token)
+                if session is None or session.publishing:
+                    raise ImportGone('unknown, consumed or publishing import')
+                seen, identity = self.parse_import(session)
+                if seen < session.total:
+                    raise Conflict('incomplete import')
+                # Freeze the staging shards; no concurrent put may change them now.
+                session.publishing = True
+            marker = None
+            try:
+                read = lambda ident: self.read(old.generation, ident)
+                candidate = Candidate(read, old.pages, old.root, old.count,
+                                      self.limits.candidate_pages, check)
+                # The window becomes gaps, then the staged list covers it outright.
+                candidate.replace(session.lo, session.hi, None, self.limits.intervals)
+                candidate.retain_reachable()
+                for lo, hi, value in identity:
+                    candidate.replace(lo, hi, value, self.limits.intervals)
+                    candidate.retain_reachable()
+                gen = old.generation
+                pages = EncodedPages(gen, candidate.base, candidate.nodes)
+                h = Head(gen, old.version + 1, candidate.root, candidate.count,
+                         candidate.base + len(pages), old.wal + FRAME_SIZE, old.checkpoint)
+                height = candidate.read(h.root).level + 1 if h.root else 0
+                # Publish intent: a durable marker, then a deliberate gap before commit.
+                room = self.import_room(token)
+                marker = room.with_name(room.name + '.done')
+                with marker.open('xb', buffering=0) as f:
+                    write(f, seal(MARK.pack(h.generation, h.version, h.root)))
+                    os.fsync(f.fileno())
+                self.sync_dir()
+                # The marker leaves a crash window before the commit; the ROOT decides.
+                if self.phase:
+                    self.phase('import_before_commit')
+                # Capacity refusals happen before any I/O and keep the staged list.
+                self.persist(old, h, pages, check)
+            except Capacity:
+                marker.unlink(missing_ok=True)
+                self.sync_dir()
+                with self.imports_lock:
+                    session.publishing = False
+                raise
+            except BaseException:
+                # A commit that entered I/O is settled by the next open.
+                raise
+            with self.state:
+                self.head = h
+                self.height = height
+            with self.cache_lock:
+                self.metrics['splits'] += candidate.splits
+                self.metrics['merges'] += candidate.merges
+            with self.imports_lock:
+                self.imports.pop(token, None)
+            # The staged list is now committed; free its room and crash markers.
+            self.discard_import(token)
+            return {'version': h.version, 'generation': h.generation, 'import': token,
+                    'shards': session.total, 'intervals': h.count}
+
+    def parse_import(self, session):
+        """Decode every staged shard and enforce cross-shard disjointness."""
+        spans = []
+        for index in sorted(session.shards):
+            piece = session.shards[index]
+            data = memoryview(piece)
+            offset = 0
+            while True:
+                if offset >= len(data):
+                    break
+                kind = data[offset]
+                if kind == 0:
+                    if any(data[offset:]):
+                        raise Corrupt('import payload padding')
+                    break
+                if kind == 1:
+                    if offset + 17 > len(data):
+                        raise Corrupt('import payload bounds')
+                    lo, hi = struct.unpack_from('>qq', data, offset + 1)
+                    value = None
+                    offset += 17
+                elif kind == 2:
+                    if offset + 82 > len(data):
+                        raise Corrupt('import payload tag')
+                    lo, hi = struct.unpack_from('>qq', data, offset + 1)
+                    packed = bytes(data[offset + 17:offset + 82])
+                    count = packed[0]
+                    if count > 64 or any(packed[1 + count:]):
+                        raise Corrupt('import payload tag')
+                    value = packed[1:1 + count]
+                    offset += 82
+                else:
+                    raise Corrupt('import payload marker')
+                if lo >= hi or not session.lo <= lo < hi <= session.hi:
+                    raise Corrupt('import payload bounds')
+                spans.append((lo, hi, value))
+        spans.sort(key=lambda item: item[0])
+        for one, two in zip(spans, spans[1:]):
+            if one[1] > two[0]:
+                raise Conflict('overlapping import intervals')
+        return len(session.shards), spans
 
     def collect(self):
         if not self.writer.acquire(blocking=False):

@@ -12,13 +12,17 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .store import Busy, Capacity, Corrupt, Deadline, Limits, RequestError, Store, Unknown, check_time
+from .store import (Busy, Capacity, Corrupt, Deadline, ImportGone, Limits, RequestError, Store, Unknown,
+                    check_time)
 
 MAX_FRAME = 1024 ** 2
 LENGTH = struct.Struct('>I')
 FIELDS = {
     'apply': ('expected', 'operations'), 'compact': (), 'status': (), 'pin': (),
     'point': ('view', 'x'), 'window': ('view', 'lo', 'hi'), 'release': ('view',),
+    'import_begin': ('window', 'shards'), 'import_put': ('import', 'index', 'intervals'),
+    'import_check': ('import',), 'import_cancel': ('import',),
+    'import_publish': ('import', 'expected'),
 }
 
 
@@ -111,6 +115,7 @@ class Job:
     name: str
     args: tuple
     expires: float
+    lane: str = 'commit'
     done: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
     started: float = 0
@@ -131,7 +136,7 @@ class Server:
     def run(self, listener):
         listener.settimeout(.05)
         self.workers = [threading.Thread(target=target, daemon=True)
-                        for target in (self.mutations, self.maintenance)]
+                        for target in (self.mutations, self.staging, self.maintenance)]
         for worker in self.workers:
             worker.start()
         try:
@@ -234,7 +239,11 @@ class Server:
         if fields is None or request.keys() != {'op', *fields}:
             raise RequestError('unknown operation or incorrect fields')
         args = tuple(request[key] for key in fields)
-        if name in ('apply', 'compact'):
+        if name == 'import_put':
+            return self.enqueue(sock, name, args, serialized=True)
+        if name in ('import_publish',):
+            return self.enqueue(sock, name, args, serialized=True)
+        if name in ('apply', 'compact', 'import_begin', 'import_cancel'):
             return self.enqueue(sock, name, args)
         if name in ('point', 'window'):
             deadline = time.monotonic() + self.timing.query
@@ -245,17 +254,22 @@ class Server:
             finally:
                 with self.query_lock:
                     self.query_deadlines.pop(sock, None)
+        if name in ('import_check',):
+            return success(self.store.import_state(*args))
         if name in ('pin', 'release'):
             return success(getattr(self.store, name)(owner, *args))
         return success(self.store.status())
 
-    def enqueue(self, sock, name, args):
+    def enqueue(self, sock, name, args, serialized=False):
         job = Job(name, args, time.monotonic() + self.timing.queue)
         with self.condition:
             if self.stopping.is_set() or len(self.pending) >= 2:
                 raise Busy('mutation queue full or stopping')
+            # Staged uploads run on their own worker and never hold the commit lane.
+            job.lane = 'stage' if serialized else 'commit'
             self.pending.append(job)
-            self.condition.notify()
+            # Two lane workers share this condition; wake both to avoid stranding jobs.
+            self.condition.notify_all()
         try:
             while not job.done.wait(.025):
                 with self.condition:
@@ -285,7 +299,11 @@ class Server:
                 self.condition.wait_for(lambda: self.pending or self.stopping.is_set())
                 if self.stopping.is_set():
                     return
-                job = self.pending.popleft()
+                job = next((item for item in self.pending if item.lane == 'commit'), None)
+                if job is None:
+                    self.condition.wait(timeout=.05)
+                    continue
+                self.pending.remove(job)
                 if job.cancelled.is_set() or time.monotonic() >= job.expires:
                     job.reply = error(Deadline('mutation queue timeout'))
                     job.done.set()
@@ -293,8 +311,7 @@ class Server:
                 job.started = time.monotonic()
                 self.executing = job
             try:
-                reply = getattr(self.store, job.name)(*job.args, deadline=MutationDeadline(job, self.timing.mutation))
-                job.reply = success(reply)
+                job.reply = success(self.execute(job, self.timing.mutation))
             except (RequestError, Capacity, Corrupt, OSError) as exc:
                 job.reply = error(exc)
                 if self.store.failed:
@@ -302,6 +319,34 @@ class Server:
             finally:
                 with self.condition:
                     self.executing = None
+                    job.done.set()
+
+
+    def execute(self, job, duration):
+        return getattr(self.store, job.name)(*job.args, deadline=MutationDeadline(job, duration))
+
+    def staging(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: any(item.lane == 'stage' for item in self.pending)
+                                        or self.stopping.is_set())
+                if self.stopping.is_set():
+                    return
+                job = next((item for item in self.pending if item.lane == 'stage'), None)
+                if job is None:
+                    continue
+                self.pending.remove(job)
+                if job.cancelled.is_set() or time.monotonic() >= job.expires:
+                    job.reply = error(Deadline('mutation queue timeout'))
+                    job.done.set()
+                    continue
+                job.started = time.monotonic()
+            try:
+                job.reply = success(self.execute(job, self.timing.queue + self.timing.mutation))
+            except (RequestError, Capacity, Corrupt, OSError) as exc:
+                job.reply = error(exc)
+            finally:
+                with self.condition:
                     job.done.set()
 
 
